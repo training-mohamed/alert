@@ -89,12 +89,7 @@
 
     <div class="field">
       <label class="label" for="soundSelect">نغمة التنبيه</label>
-      <select id="soundSelect" class="select">
-        <option value="bell">جرس</option>
-        <option value="chime">نغمة صاعدة</option>
-        <option value="beep">بيب</option>
-        <option value="file">ملف من الجهاز</option>
-      </select>
+      <select id="soundSelect" class="select"></select>
       <input id="soundFile" type="file" accept="audio/*" hidden>
       <button id="pickFile" class="btn ghost small" type="button" hidden>اختار ملف صوت من الموبايل</button>
       <div id="fileName" class="muted"></div>
@@ -113,6 +108,10 @@
     </div>
 
     <p id="deadzoneNote" class="muted">الشريط الفاضي على الشمال مخصص لمنطقة اللمس الميتة في شاشتك.</p>
+
+    <div class="sheet-actions">
+      <button id="saveBtn" class="btn primary" type="button">حفظ</button>
+    </div>
   </div>
 </div>
 

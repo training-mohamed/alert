@@ -104,6 +104,7 @@ input[type=range]{width:100%;accent-color:var(--accent);height:2rem}
 }
 .muted{font-size:.8rem;color:var(--muted);line-height:1.5;margin-top:.4rem}
 .switch{width:1.4rem;height:1.4rem;accent-color:var(--accent)}
+.sheet-actions{display:flex;gap:.7rem;margin-top:1.4rem;padding-top:.4rem}
 @media (min-width:520px){
   body{padding-left:calc(1cm + 1.5rem)}
   .ring-wrap{width:17rem;height:17rem}

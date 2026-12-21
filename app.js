@@ -11,13 +11,16 @@ const STR = {
     settings:'الإعدادات', close:'إغلاق', language:'اللغة', fontSize:'حجم الخط',
     preview:'نموذج للخط: التنبيه القادم بعد 12:34', colour:'لون التطبيق',
     sound:'نغمة التنبيه', volume:'مستوى صوت التنبيه',
-    volumeNote:'الصوت بيطلع على قناة إشعارات الموبايل، فبيتأثر بمستوى صوت الإشعارات.',
+    volumeNote:'الصوت بيطلع من التطبيق نفسه بالنغمة اللي تختارها، مش من نغمة إشعارات الموبايل.',
     vibrate:'اهتزاز مع كل تنبيه', testSound:'تجربة الصوت',
     pickFile:'اختار ملف صوت من الموبايل', fileName:'الملف: ',
     deadzone:'الشريط الفاضي على الشمال مخصص لمنطقة اللمس الميتة في شاشتك.',
-    toneBell:'جرس', toneChime:'نغمة صاعدة', toneBeep:'بيب', toneFile:'ملف من الجهاز',
+    save:'حفظ', saved:'تم الحفظ',
+    toneBell:'جرس', toneChime:'نغمة صاعدة', toneBeep:'بيب',
+    tonePing:'بينج', toneAlarm:'إنذار', toneDing:'دينج', toneBuzz:'باز',
+    toneFile:'ملف من الجهاز',
     alertTitle:'وقت التنبيه', alertBody:(m)=>`العداد خلص. التنبيه الجاي بعد ${m} دقيقة.`,
-    audioWarn:'المتصفح مش شغال صوت. دوس «بدء» تاني عشان يشتغل.'
+    audioWarn:'الصوت مقفول من المتصفح. دوس على الشاشة أو «بدء» تاني عشان يشتغل.'
   },
   en: {
     start:'Start', stop:'Stop', stopped:'Stopped', running:'Running',
@@ -28,27 +31,36 @@ const STR = {
     settings:'Settings', close:'Close', language:'Language', fontSize:'Font size',
     preview:'Font preview: next alert in 12:34', colour:'App colour',
     sound:'Alert sound', volume:'Alert volume',
-    volumeNote:'The alert plays on the phone\u2019s notification stream, so it follows your notification volume.',
+    volumeNote:'The sound is played by the app itself with the tone you choose, not by the phone\u2019s notification sound.',
     vibrate:'Vibrate on every alert', testSound:'Test the sound',
     pickFile:'Pick an audio file from the phone', fileName:'File: ',
     deadzone:'The empty strip on the left is reserved for your screen\u2019s dead touch zone.',
-    toneBell:'Bell', toneChime:'Chime', toneBeep:'Beep', toneFile:'File from device',
+    save:'Save', saved:'Saved',
+    toneBell:'Bell', toneChime:'Chime', toneBeep:'Beep',
+    tonePing:'Ping', toneAlarm:'Alarm', toneDing:'Ding', toneBuzz:'Buzz',
+    toneFile:'File from device',
     alertTitle:'Alert time', alertBody:(m)=>`Countdown finished. Next alert in ${m} min.`,
-    audioWarn:'The browser is not playing audio. Tap Start again to wake it.'
+    audioWarn:'The browser is not playing audio. Tap the screen or press Start again.'
   }
 };
 const t = (k) => STR[S.lang][k];
 
+/* ---------- tones ---------- */
+const TONES = ['bell','chime','beep','ping','alarm','ding','buzz'];
+const TONE_KEYS = { bell:'toneBell', chime:'toneChime', beep:'toneBeep', ping:'tonePing',
+                    alarm:'toneAlarm', ding:'toneDing', buzz:'toneBuzz', file:'toneFile' };
+
 /* ---------- state ---------- */
 const KEY = 'alert.state.v1';
-const DEFAULTS = { interval:30, running:false, deadline:0, cycles:0, lang:'ar', scale:1, theme:0, sound:'bell', volume:80, vibrate:true, fileName:'' };
+const DEFAULTS = { interval:30, running:false, deadline:0, cycles:0, lang:'ar', scale:1,
+                   theme:0, sound:'bell', volume:80, vibrate:true, fileName:'' };
 let S = Object.assign({}, DEFAULTS);
 try { const raw = localStorage.getItem(KEY); if (raw) S = Object.assign(S, JSON.parse(raw)); } catch (e) {}
 function save(){ try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
 
 const THEMES = ['#2F6BFF','#0E9AA7','#2E9E5B','#7C5CFC','#EF7A34','#E04F5F'];
 const PRESETS = [15,30,45,60,90,120];
-const AHEAD = 3;               // how many future alerts to arm on the audio clock
+const AHEAD = 3;
 const RING_LEN = 2 * Math.PI * 104;
 
 const $ = (id) => document.getElementById(id);
@@ -60,38 +72,40 @@ const el = {
   fontPreview:$('fontPreview'), swatches:$('swatches'), soundSelect:$('soundSelect'),
   soundFile:$('soundFile'), pickFile:$('pickFile'), fileName:$('fileName'), testSound:$('testSound'),
   volRange:$('volRange'), vibrate:$('vibrate'), hint:$('hint'), audioWarn:$('audioWarn'),
-  intervalTitle:$('intervalTitle')
+  intervalTitle:$('intervalTitle'), saveBtn:$('saveBtn')
 };
 
 /* ---------- audio ---------- */
 let ctx = null, master = null, keepAlive = null;
-const queue = [];              // {cycle, nodes:[]}
+const queue = [];
 let fileBuffer = null;
 
-function ensureAudio(){
-  if (!ctx){
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
-    ctx = new AC();
-    master = ctx.createGain();
-    master.gain.value = S.volume / 100;
-    master.connect(ctx.destination);
-    // silent looping source: keeps Chrome treating this page as playing audio,
-    // which is what stops it freezing the timers when the screen goes off
-    const buf = ctx.createBuffer(1, Math.max(1, ctx.sampleRate), ctx.sampleRate);
-    keepAlive = ctx.createBufferSource();
-    keepAlive.buffer = buf;
-    keepAlive.loop = true;
-    const silent = ctx.createGain();
-    silent.gain.value = 0.0001;
-    keepAlive.connect(silent).connect(ctx.destination);
-    keepAlive.start();
-  }
-  if (ctx.state === 'suspended') ctx.resume();
+function createCtx(){
+  if (ctx) return ctx;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  ctx = new AC();
+  master = ctx.createGain();
+  master.gain.value = S.volume / 100;
+  master.connect(ctx.destination);
+  const buf = ctx.createBuffer(1, Math.max(1, ctx.sampleRate), ctx.sampleRate);
+  keepAlive = ctx.createBufferSource();
+  keepAlive.buffer = buf;
+  keepAlive.loop = true;
+  const silent = ctx.createGain();
+  silent.gain.value = 0.0001;
+  keepAlive.connect(silent).connect(ctx.destination);
+  try { keepAlive.start(); } catch (e) {}
   return ctx;
 }
 
-function envelope(node, when, dur, peak){
+function resumeCtx(){
+  const c = createCtx();
+  if (c && c.state === 'suspended') c.resume();
+  return c;
+}
+
+function env(node, when, dur, peak){
   const g = ctx.createGain();
   g.gain.setValueAtTime(0.0001, when);
   g.gain.exponentialRampToValueAtTime(peak, when + 0.02);
@@ -100,42 +114,55 @@ function envelope(node, when, dur, peak){
   return g;
 }
 
-function scheduleSound(when){
+function osc(freq, type, at, dur, peak){
+  const o = ctx.createOscillator();
+  o.type = type || 'sine';
+  o.frequency.value = freq;
+  env(o, at, dur, peak);
+  o.start(at);
+  o.stop(at + dur + 0.05);
+  return o;
+}
+
+/* Every tone is synthesised here, by this page, on its own audio graph. */
+function playTone(kind, when){
   const nodes = [];
-  const kind = S.sound;
+  const freqs = [];
   if (kind === 'file' && fileBuffer){
     const src = ctx.createBufferSource();
     src.buffer = fileBuffer;
-    envelope(src, when, Math.min(6, fileBuffer.duration || 3), 0.9);
+    const dur = Math.min(8, fileBuffer.duration || 3);
+    env(src, when, dur, 0.95);
     src.start(when);
     nodes.push(src);
+    window.__lastTone = { kind: 'file', freqs: [0], duration: dur };
     return nodes;
   }
   if (kind === 'chime'){
-    [523.25, 659.25, 783.99].forEach((f, i) => {
-      const o = ctx.createOscillator(), at = when + i * 0.18;
-      o.type = 'sine'; o.frequency.value = f;
-      envelope(o, at, 1.1, 0.5);
-      o.start(at); o.stop(at + 1.2);
-      nodes.push(o);
-    });
+    [523.25, 659.25, 783.99].forEach((f, i) => { freqs.push(f); nodes.push(osc(f, 'sine', when + i * 0.18, 1.1, 0.5)); });
   } else if (kind === 'beep'){
-    [0, 0.22, 0.44].forEach((d) => {
-      const o = ctx.createOscillator(), at = when + d;
-      o.type = 'square'; o.frequency.value = 1000;
-      envelope(o, at, 0.14, 0.28);
-      o.start(at); o.stop(at + 0.16);
-      nodes.push(o);
+    [0, 0.22, 0.44].forEach((d) => { freqs.push(1000); nodes.push(osc(1000, 'square', when + d, 0.14, 0.28)); });
+  } else if (kind === 'ping'){
+    freqs.push(1568, 2093);
+    nodes.push(osc(1568, 'sine', when, 0.55, 0.45));
+    nodes.push(osc(2093, 'sine', when + 0.09, 0.45, 0.25));
+  } else if (kind === 'alarm'){
+    [0, 0.28, 0.56, 0.84].forEach((d, i) => {
+      const f = i % 2 === 0 ? 660 : 880;
+      freqs.push(f);
+      nodes.push(osc(f, 'sawtooth', when + d, 0.24, 0.3));
     });
+  } else if (kind === 'ding'){
+    freqs.push(1046.5);
+    nodes.push(osc(1046.5, 'triangle', when, 0.9, 0.5));
+  } else if (kind === 'buzz'){
+    [0, 0.42].forEach((d) => { freqs.push(180); nodes.push(osc(180, 'sawtooth', when + d, 0.3, 0.35)); });
   } else {
-    [880, 1320].forEach((f, i) => {
-      const o = ctx.createOscillator(), at = when + i * 0.01;
-      o.type = 'sine'; o.frequency.value = f;
-      envelope(o, at, 1.3, i === 0 ? 0.55 : 0.3);
-      o.start(at); o.stop(at + 1.4);
-      nodes.push(o);
-    });
+    freqs.push(880, 1320);
+    nodes.push(osc(880, 'sine', when, 1.3, 0.55));
+    nodes.push(osc(1320, 'sine', when + 0.01, 1.3, 0.3));
   }
+  window.__lastTone = { kind, freqs };
   return nodes;
 }
 
@@ -156,12 +183,61 @@ function armQueue(){
     const at = deadlineFor(c);
     if (at <= now - 500) continue;
     const delay = Math.max(0.05, (at - now) / 1000);
-    queue.push({ cycle: c, nodes: scheduleSound(ctx.currentTime + delay) });
+    queue.push({ cycle: c, nodes: playTone(S.sound, ctx.currentTime + delay) });
   }
-  // drop entries whose cycle already passed
   for (let i = queue.length - 1; i >= 0; i--){
     if (deadlineFor(queue[i].cycle) < now - 2000) queue.splice(i, 1);
   }
+}
+
+/* ---------- picked file, kept in IndexedDB ---------- */
+function idb(){
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('alert-db', 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore('files'); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbPut(key, value){
+  const db = await idb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('files', 'readwrite');
+    tx.objectStore('files').put(value, key);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function idbGet(key){
+  const db = await idb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('files', 'readonly');
+    const rq = tx.objectStore('files').get(key);
+    rq.onsuccess = () => resolve(rq.result);
+    rq.onerror = () => reject(rq.error);
+  });
+}
+
+function decodeInto(arrayBuffer){
+  return new Promise((resolve) => {
+    const c = createCtx();
+    if (!c || !c.decodeAudioData) return resolve(null);
+    try {
+      c.decodeAudioData(arrayBuffer.slice(0),
+        (decoded) => resolve(decoded),
+        () => resolve(null));
+    } catch (e) { resolve(null); }
+  });
+}
+
+async function loadSavedFile(){
+  try {
+    const rec = await idbGet('sound');
+    if (!rec || !rec.buf) return;
+    S.fileName = rec.name || '';
+    fileBuffer = await decodeInto(rec.buf);
+    if (el.fileName) el.fileName.textContent = S.fileName ? (t('fileName') + S.fileName) : '';
+  } catch (e) {}
 }
 
 /* ---------- alerts ---------- */
@@ -171,8 +247,15 @@ function vibrate(){
 
 function notify(){
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
-  const body = t('alertBody')(S.interval);
-  const opts = { body, icon:'icon-192.png', badge:'icon-192.png', tag:'alert-cycle', renotify:true };
+  const opts = {
+    body: t('alertBody')(S.interval),
+    icon: 'icon-192.png',
+    badge: 'icon-192.png',
+    tag: 'alert-cycle',
+    renotify: true,
+    silent: true,          // the sound comes from our own audio graph, never from the OS
+    vibrate: []
+  };
   if (navigator.serviceWorker && navigator.serviceWorker.ready){
     navigator.serviceWorker.ready.then((reg) => reg.showNotification(t('alertTitle'), opts)).catch(() => {});
   } else {
@@ -247,7 +330,7 @@ function render(){
 
 /* ---------- actions ---------- */
 function start(){
-  ensureAudio();
+  resumeCtx();
   askNotify();
   S.running = true;
   S.cycles = 0;
@@ -277,7 +360,24 @@ function setIntervalMinutes(v){
   render();
 }
 
-/* ---------- settings ---------- */
+/* ---------- settings sheet ---------- */
+function openSheet(){
+  el.sheet.hidden = false;
+  try { history.pushState({ alertSheet: true }, ''); } catch (e) {}
+}
+
+function hideSheet(){
+  el.sheet.hidden = true;
+}
+
+function closeSheet(){
+  if (history.state && history.state.alertSheet){
+    history.back();          // the popstate handler hides the sheet
+  } else {
+    hideSheet();
+  }
+}
+
 function applyTheme(){
   document.documentElement.style.setProperty('--accent', THEMES[S.theme] || THEMES[0]);
   const meta = document.querySelector('meta[name=theme-color]');
@@ -291,6 +391,18 @@ function applyScale(){
   el.fontPreview.style.fontSize = `${0.85 * S.scale}rem`;
 }
 
+function buildToneOptions(){
+  el.soundSelect.innerHTML = '';
+  TONES.concat(['file']).forEach((k) => {
+    const o = document.createElement('option');
+    o.value = k;
+    o.textContent = t(TONE_KEYS[k]);
+    el.soundSelect.appendChild(o);
+  });
+  el.soundSelect.value = S.sound;
+  el.pickFile.hidden = S.sound !== 'file';
+}
+
 function applyLang(){
   document.documentElement.lang = S.lang;
   document.documentElement.dir = S.lang === 'ar' ? 'rtl' : 'ltr';
@@ -301,26 +413,25 @@ function applyLang(){
   el.intervalTitle.textContent = t('intervalTitle');
   el.settings.setAttribute('aria-label', t('settings'));
   el.closeSheet.setAttribute('aria-label', t('close'));
-  document.querySelector('#sheetTitle').textContent = t('settings');
-  document.querySelectorAll('.field')[0].querySelector('.label').textContent = t('language');
-  document.querySelectorAll('.field')[1].querySelector('.label').textContent = t('fontSize');
+  $('sheetTitle').textContent = t('settings');
+  const fields = document.querySelectorAll('.field');
+  fields[0].querySelector('.label').textContent = t('language');
+  fields[1].querySelector('.label').textContent = t('fontSize');
   el.fontPreview.textContent = t('preview');
-  document.querySelectorAll('.field')[2].querySelector('.label').textContent = t('colour');
-  document.querySelectorAll('.field')[3].querySelector('.label').textContent = t('sound');
-  el.soundSelect.options[0].text = t('toneBell');
-  el.soundSelect.options[1].text = t('toneChime');
-  el.soundSelect.options[2].text = t('toneBeep');
-  el.soundSelect.options[3].text = t('toneFile');
+  fields[2].querySelector('.label').textContent = t('colour');
+  fields[3].querySelector('.label').textContent = t('sound');
+  fields[4].querySelector('.label').textContent = t('volume');
+  $('volumeNote').textContent = t('volumeNote');
+  fields[5].querySelector('.label').textContent = t('vibrate');
+  $('deadzoneNote').textContent = t('deadzone');
   el.pickFile.textContent = t('pickFile');
   el.testSound.textContent = t('testSound');
-  document.querySelectorAll('.field')[4].querySelector('.label').textContent = t('volume');
-  $('volumeNote').textContent = t('volumeNote');
-  document.querySelectorAll('.field')[5].querySelector('.label').textContent = t('vibrate');
-  $('deadzoneNote').textContent = t('deadzone');
+  el.saveBtn.textContent = t('save');
   el.audioWarn.textContent = t('audioWarn');
   el.langAr.setAttribute('aria-pressed', String(S.lang === 'ar'));
   el.langEn.setAttribute('aria-pressed', String(S.lang === 'en'));
   el.fileName.textContent = S.fileName ? (t('fileName') + S.fileName) : '';
+  buildToneOptions();
   render();
 }
 
@@ -346,9 +457,15 @@ function wire(){
   el.stop.addEventListener('click', stop);
   $('minus').addEventListener('click', () => setIntervalMinutes(S.interval - 5));
   $('plus').addEventListener('click', () => setIntervalMinutes(S.interval + 5));
-  el.settings.addEventListener('click', () => { el.sheet.hidden = false; });
-  el.closeSheet.addEventListener('click', () => { el.sheet.hidden = true; });
-  el.sheet.addEventListener('click', (e) => { if (e.target === el.sheet) el.sheet.hidden = true; });
+  el.settings.addEventListener('click', openSheet);
+  el.closeSheet.addEventListener('click', closeSheet);
+  el.sheet.addEventListener('click', (e) => { if (e.target === el.sheet) closeSheet(); });
+  window.addEventListener('popstate', () => { hideSheet(); });
+  el.saveBtn.addEventListener('click', () => {
+    save();
+    if (ctx && ctx.state === 'suspended') ctx.resume();
+    closeSheet();
+  });
 
   el.langAr.addEventListener('click', () => { S.lang = 'ar'; save(); applyLang(); });
   el.langEn.addEventListener('click', () => { S.lang = 'en'; save(); applyLang(); });
@@ -366,28 +483,23 @@ function wire(){
   });
 
   el.pickFile.addEventListener('click', () => el.soundFile.click());
-  el.soundFile.addEventListener('change', () => {
+  el.soundFile.addEventListener('change', async () => {
     const f = el.soundFile.files && el.soundFile.files[0];
     if (!f) return;
-    ensureAudio();
-    const reader = new FileReader();
-    reader.onload = () => {
-      const buf = reader.result;
-      (ctx.decodeAudioData(buf, (decoded) => {
-        fileBuffer = decoded;
-        S.sound = 'file'; S.fileName = f.name;
-        el.soundSelect.value = 'file'; el.pickFile.hidden = false;
-        save(); applyLang();
-      }, () => {}));
-    };
-    reader.readAsArrayBuffer(f);
+    createCtx();
+    const buf = await f.arrayBuffer();
+    fileBuffer = await decodeInto(buf);
+    S.sound = 'file'; S.fileName = f.name;
+    el.soundSelect.value = 'file'; el.pickFile.hidden = false;
+    save(); applyLang();
+    try { await idbPut('sound', { name: f.name, type: f.type, buf }); } catch (e) {}
   });
 
   el.testSound.addEventListener('click', () => {
-    ensureAudio();
+    resumeCtx();
     if (!ctx) return;
     if (S.sound === 'file' && !fileBuffer){ el.soundFile.click(); return; }
-    scheduleSound(ctx.currentTime + 0.05);
+    playTone(S.sound, ctx.currentTime + 0.05);
   });
 
   el.volRange.addEventListener('input', () => {
@@ -407,6 +519,10 @@ function wire(){
   });
   window.addEventListener('pageshow', () => { if (S.running){ cancelQueue(); armQueue(); } });
   window.addEventListener('beforeunload', save);
+
+  // a first gesture anywhere lets the browser start our audio again after a reload
+  const wake = () => { resumeCtx(); if (S.running){ cancelQueue(); armQueue(); } };
+  document.addEventListener('pointerdown', wake, { once: true });
 }
 
 function boot(){
@@ -417,9 +533,8 @@ function boot(){
   applyLang();
   el.volRange.value = String(S.volume);
   el.vibrate.checked = S.vibrate;
-  el.soundSelect.value = S.sound;
-  el.pickFile.hidden = S.sound !== 'file';
   render();
+  loadSavedFile();
   setInterval(tick, 500);
   if ('serviceWorker' in navigator){
     navigator.serviceWorker.register('sw.js').catch(() => {});
