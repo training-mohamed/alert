@@ -15,7 +15,7 @@ const STR = {
     vibrate:'اهتزاز مع كل تنبيه', testSound:'تجربة الصوت',
     pickFile:'اختار ملف صوت من الموبايل', fileName:'الملف: ',
     deadzone:'الشريط الفاضي على الشمال مخصص لمنطقة اللمس الميتة في شاشتك.',
-    save:'حفظ', saved:'تم الحفظ',
+    save:'حفظ', saved:'تم الحفظ', version:'الإصدار',
     toneBell:'جرس', toneChime:'نغمة صاعدة', toneBeep:'بيب',
     tonePing:'بينج', toneAlarm:'إنذار', toneDing:'دينج', toneBuzz:'باز',
     toneFile:'ملف من الجهاز',
@@ -35,7 +35,7 @@ const STR = {
     vibrate:'Vibrate on every alert', testSound:'Test the sound',
     pickFile:'Pick an audio file from the phone', fileName:'File: ',
     deadzone:'The empty strip on the left is reserved for your screen\u2019s dead touch zone.',
-    save:'Save', saved:'Saved',
+    save:'Save', saved:'Saved', version:'Version',
     toneBell:'Bell', toneChime:'Chime', toneBeep:'Beep',
     tonePing:'Ping', toneAlarm:'Alarm', toneDing:'Ding', toneBuzz:'Buzz',
     toneFile:'File from device',
@@ -59,7 +59,23 @@ try { const raw = localStorage.getItem(KEY); if (raw) S = Object.assign(S, JSON.
 function save(){ try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
 
 const THEMES = ['#2F6BFF','#0E9AA7','#2E9E5B','#7C5CFC','#EF7A34','#E04F5F'];
-const PRESETS = [15,30,45,60,90,120];
+const PRESETS = [15,30,45,60,90,120,150,180,240,300,360,420,480,540,600,660,720];
+const HOURS_AR = { 90:'ساعة ونص', 120:'ساعتين', 150:'ساعتين ونص', 180:'٣ ساعات', 240:'٤ ساعات',
+                   300:'٥ ساعات', 360:'٦ ساعات', 420:'٧ ساعات', 480:'٨ ساعات', 540:'٩ ساعات',
+                   600:'١٠ ساعات', 660:'١١ ساعة', 720:'١٢ ساعة' };
+const HOURS_EN = { 90:'1.5 h', 120:'2 h', 150:'2.5 h', 180:'3 h', 240:'4 h', 300:'5 h',
+                   360:'6 h', 420:'7 h', 480:'8 h', 540:'9 h', 600:'10 h', 660:'11 h', 720:'12 h' };
+
+function labelFor(min){
+  if (min <= 60) return String(min);
+  const map = S.lang === 'ar' ? HOURS_AR : HOURS_EN;
+  return map[min] || (min / 60) + ' h';
+}
+
+function intervalLabel(min){
+  if (min <= 60) return `${min} ${t('minute')}`;
+  return labelFor(min);
+}
 const AHEAD = 3;
 const RING_LEN = 2 * Math.PI * 104;
 
@@ -79,6 +95,7 @@ const el = {
 let ctx = null, master = null, keepAlive = null;
 const queue = [];
 let fileBuffer = null;
+let fileGain = 1;
 
 function createCtx(){
   if (ctx) return ctx;
@@ -86,8 +103,15 @@ function createCtx(){
   if (!AC) return null;
   ctx = new AC();
   master = ctx.createGain();
-  master.gain.value = S.volume / 100;
-  master.connect(ctx.destination);
+  master.gain.value = volumeGain();
+  const limiter = ctx.createDynamicsCompressor();
+  limiter.threshold.value = -1.5;
+  limiter.knee.value = 0;
+  limiter.ratio.value = 20;
+  limiter.attack.value = 0.003;
+  limiter.release.value = 0.25;
+  master.connect(limiter);
+  limiter.connect(ctx.destination);
   const buf = ctx.createBuffer(1, Math.max(1, ctx.sampleRate), ctx.sampleRate);
   keepAlive = ctx.createBufferSource();
   keepAlive.buffer = buf;
@@ -99,72 +123,109 @@ function createCtx(){
   return ctx;
 }
 
+/* The slider is a real control: 100 is full scale, 50 is about -8 dB. */
+function volumeGain(){
+  const v = Math.max(0, Math.min(100, S.volume)) / 100;
+  return Math.pow(v, 1.4);
+}
+
 function resumeCtx(){
   const c = createCtx();
   if (c && c.state === 'suspended') c.resume();
   return c;
 }
 
-function env(node, when, dur, peak){
-  const g = ctx.createGain();
-  g.gain.setValueAtTime(0.0001, when);
-  g.gain.exponentialRampToValueAtTime(peak, when + 0.02);
-  g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
-  node.connect(g).connect(master);
-  return g;
+function env(g, node, dest, when, dur, peak){
+  const gn = g.createGain();
+  gn.gain.setValueAtTime(0.0001, when);
+  gn.gain.exponentialRampToValueAtTime(Math.max(0.001, peak), when + 0.02);
+  gn.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+  node.connect(gn).connect(dest);
+  return gn;
 }
 
-function osc(freq, type, at, dur, peak){
-  const o = ctx.createOscillator();
+function osc(g, dest, freq, type, at, dur, peak){
+  const o = g.createOscillator();
   o.type = type || 'sine';
   o.frequency.value = freq;
-  env(o, at, dur, peak);
+  env(g, o, dest, at, dur, peak);
   o.start(at);
   o.stop(at + dur + 0.05);
   return o;
 }
 
-/* Every tone is synthesised here, by this page, on its own audio graph. */
-function playTone(kind, when){
+/* Every tone is synthesised here, by this page, on its own audio graph,
+   normalised so simultaneous partials add up to about full scale. */
+function playTone(kind, when, g, dest){
+  g = g || ctx;
+  dest = dest || master;
   const nodes = [];
   const freqs = [];
+  if (!g || !dest) return nodes;
+
   if (kind === 'file' && fileBuffer){
-    const src = ctx.createBufferSource();
+    const src = g.createBufferSource();
     src.buffer = fileBuffer;
-    const dur = Math.min(8, fileBuffer.duration || 3);
-    env(src, when, dur, 0.95);
+    const dur = Math.min(10, fileBuffer.duration || 3);
+    const gn = g.createGain();
+    gn.gain.value = fileGain;
+    gn.gain.setValueAtTime(fileGain, when + Math.max(0.05, dur - 0.06));
+    gn.gain.linearRampToValueAtTime(0.0001, when + dur);
+    src.connect(gn).connect(dest);
     src.start(when);
+    src.stop(when + dur + 0.02);
     nodes.push(src);
-    window.__lastTone = { kind: 'file', freqs: [0], duration: dur };
+    window.__lastTone = { kind: 'file', freqs: [0], duration: dur, gain: fileGain };
     return nodes;
   }
+
   if (kind === 'chime'){
-    [523.25, 659.25, 783.99].forEach((f, i) => { freqs.push(f); nodes.push(osc(f, 'sine', when + i * 0.18, 1.1, 0.5)); });
+    [523.25, 659.25, 783.99].forEach((f, i) => { freqs.push(f); nodes.push(osc(g, dest, f, 'sine', when + i * 0.18, 1.1, 0.8)); });
   } else if (kind === 'beep'){
-    [0, 0.22, 0.44].forEach((d) => { freqs.push(1000); nodes.push(osc(1000, 'square', when + d, 0.14, 0.28)); });
+    [0, 0.22, 0.44].forEach((d) => { freqs.push(1000); nodes.push(osc(g, dest, 1000, 'square', when + d, 0.16, 0.87)); });
   } else if (kind === 'ping'){
     freqs.push(1568, 2093);
-    nodes.push(osc(1568, 'sine', when, 0.55, 0.45));
-    nodes.push(osc(2093, 'sine', when + 0.09, 0.45, 0.25));
+    nodes.push(osc(g, dest, 1568, 'sine', when, 0.6, 1.7));
+    nodes.push(osc(g, dest, 2093, 'sine', when + 0.09, 0.5, 0.55));
   } else if (kind === 'alarm'){
     [0, 0.28, 0.56, 0.84].forEach((d, i) => {
       const f = i % 2 === 0 ? 660 : 880;
       freqs.push(f);
-      nodes.push(osc(f, 'sawtooth', when + d, 0.24, 0.3));
+      nodes.push(osc(g, dest, f, 'sawtooth', when + d, 0.26, 0.88));
     });
   } else if (kind === 'ding'){
     freqs.push(1046.5);
-    nodes.push(osc(1046.5, 'triangle', when, 0.9, 0.5));
+    nodes.push(osc(g, dest, 1046.5, 'triangle', when, 0.95, 2.0));
   } else if (kind === 'buzz'){
-    [0, 0.42].forEach((d) => { freqs.push(180); nodes.push(osc(180, 'sawtooth', when + d, 0.3, 0.35)); });
+    [0, 0.42].forEach((d) => { freqs.push(180); nodes.push(osc(g, dest, 180, 'sawtooth', when + d, 0.32, 0.99)); });
   } else {
     freqs.push(880, 1320);
-    nodes.push(osc(880, 'sine', when, 1.3, 0.55));
-    nodes.push(osc(1320, 'sine', when + 0.01, 1.3, 0.3));
+    nodes.push(osc(g, dest, 880, 'sine', when, 1.35, 1.2));
+    nodes.push(osc(g, dest, 1320, 'sine', when + 0.01, 1.35, 0.64));
   }
   window.__lastTone = { kind, freqs };
   return nodes;
 }
+
+/* Offline render of the real tone chain, so the peak level can be measured. */
+window.__measure = async function (kind){
+  const Off = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!Off) return null;
+  const g = new Off(1, 44100 * 3, 44100);
+  const lim = g.createDynamicsCompressor();
+  lim.threshold.value = -1.5; lim.knee.value = 0; lim.ratio.value = 20;
+  lim.attack.value = 0.003; lim.release.value = 0.25;
+  const dest = g.createGain();
+  dest.gain.value = volumeGain();
+  dest.connect(lim);
+  lim.connect(g.destination);
+  playTone(kind, 0.02, g, dest);
+  const rendered = await g.startRendering();
+  const data = rendered.getChannelData(0);
+  let peak = 0;
+  for (let i = 0; i < data.length; i++){ const a = Math.abs(data[i]); if (a > peak) peak = a; }
+  return Math.round(peak * 1000) / 1000;
+};
 
 function cancelQueue(){
   while (queue.length){
@@ -183,7 +244,7 @@ function armQueue(){
     const at = deadlineFor(c);
     if (at <= now - 500) continue;
     const delay = Math.max(0.05, (at - now) / 1000);
-    queue.push({ cycle: c, nodes: playTone(S.sound, ctx.currentTime + delay) });
+    queue.push({ cycle: c, nodes: playTone(S.sound, ctx.currentTime + delay, ctx, master) });
   }
   for (let i = queue.length - 1; i >= 0; i--){
     if (deadlineFor(queue[i].cycle) < now - 2000) queue.splice(i, 1);
@@ -230,12 +291,25 @@ function decodeInto(arrayBuffer){
   });
 }
 
+function normaliseFile(buf){
+  if (!buf) { fileGain = 1; return; }
+  try {
+    let peak = 0;
+    for (let c = 0; c < buf.numberOfChannels; c++){
+      const d = buf.getChannelData(c);
+      for (let i = 0; i < d.length; i += 8){ const a = Math.abs(d[i]); if (a > peak) peak = a; }
+    }
+    fileGain = peak > 0.001 ? Math.min(8, 0.97 / peak) : 1;
+  } catch (e) { fileGain = 1; }
+}
+
 async function loadSavedFile(){
   try {
     const rec = await idbGet('sound');
     if (!rec || !rec.buf) return;
     S.fileName = rec.name || '';
     fileBuffer = await decodeInto(rec.buf);
+    normaliseFile(fileBuffer);
     if (el.fileName) el.fileName.textContent = S.fileName ? (t('fileName') + S.fileName) : '';
   } catch (e) {}
 }
@@ -311,8 +385,8 @@ function render(){
   el.ringProg.style.strokeDasharray = String(RING_LEN);
   el.ringProg.style.strokeDashoffset = String(RING_LEN * (1 - frac));
   el.time.textContent = fmt(remaining);
-  el.ringLabel.textContent = `${S.interval} ${t('minute')}`;
-  el.intervalText.textContent = `${S.interval} ${t('minute')}`;
+  el.ringLabel.textContent = intervalLabel(S.interval);
+  el.intervalText.textContent = intervalLabel(S.interval);
   if (S.running){
     el.status.textContent = t('running');
     el.status.classList.add('running');
@@ -428,21 +502,30 @@ function applyLang(){
   el.testSound.textContent = t('testSound');
   el.saveBtn.textContent = t('save');
   el.audioWarn.textContent = t('audioWarn');
+  $('version').textContent = t('version') + ' 2.0';
   el.langAr.setAttribute('aria-pressed', String(S.lang === 'ar'));
   el.langEn.setAttribute('aria-pressed', String(S.lang === 'en'));
   el.fileName.textContent = S.fileName ? (t('fileName') + S.fileName) : '';
   buildToneOptions();
+  buildChips();
   render();
 }
 
-function buildUi(){
+function buildChips(){
+  el.presets.innerHTML = '';
   PRESETS.forEach((m) => {
     const b = document.createElement('button');
-    b.type = 'button'; b.className = 'chip'; b.dataset.min = String(m);
-    b.textContent = String(m);
+    b.type = 'button'; b.className = 'chip' + (m > 60 ? ' chip-long' : '');
+    b.dataset.min = String(m);
+    b.textContent = labelFor(m);
+    b.setAttribute('aria-pressed', String(m === S.interval));
     b.addEventListener('click', () => setIntervalMinutes(m));
     el.presets.appendChild(b);
   });
+}
+
+function buildUi(){
+  buildChips();
   THEMES.forEach((c, i) => {
     const s = document.createElement('button');
     s.type = 'button'; s.className = 'swatch'; s.style.background = c;
@@ -489,6 +572,7 @@ function wire(){
     createCtx();
     const buf = await f.arrayBuffer();
     fileBuffer = await decodeInto(buf);
+    normaliseFile(fileBuffer);
     S.sound = 'file'; S.fileName = f.name;
     el.soundSelect.value = 'file'; el.pickFile.hidden = false;
     save(); applyLang();
@@ -499,12 +583,12 @@ function wire(){
     resumeCtx();
     if (!ctx) return;
     if (S.sound === 'file' && !fileBuffer){ el.soundFile.click(); return; }
-    playTone(S.sound, ctx.currentTime + 0.05);
+    playTone(S.sound, ctx.currentTime + 0.05, ctx, master);
   });
 
   el.volRange.addEventListener('input', () => {
     S.volume = Number(el.volRange.value);
-    if (master) master.gain.value = S.volume / 100;
+    if (master) master.gain.value = volumeGain();
     save();
   });
 
